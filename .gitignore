@@ -1,0 +1,9 @@
+.cache/
+.conda/
+.mplcache/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+sign_templates.json
