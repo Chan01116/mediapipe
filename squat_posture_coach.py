@@ -6,7 +6,8 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -44,6 +45,8 @@ mp_pose = mp.solutions.pose
 
 LEFT = "left"
 RIGHT = "right"
+FRONT = "FRONT"
+SIDE = "SIDE"
 
 # Put a YouTube URL, direct video URL, or local video path here for testing.
 # Leave empty to use the webcam.
@@ -51,12 +54,62 @@ SOURCE_PATH = "https://www.youtube.com/shorts/JzfEeZ-WYKE"
 PLAYBACK_SPEED = 1.0
 VOICE_FEEDBACK_ENABLED = True
 VOICE_COOLDOWN_SECONDS = 2.8
-VOICE_STABLE_FRAMES = 12
+VOICE_STABLE_FRAMES = 10
+VIEW_MODE_OVERRIDE = "auto"
+SET_TARGET_REPS = 10
+REP_HISTORY_SIZE = 5
+SMOOTHING_FRAMES = 8
+
+
+def clamp(value, minimum, maximum):
+    return max(minimum, min(value, maximum))
+
+
+def average(values, default=0.0):
+    return sum(values) / len(values) if values else default
+
+
+def stddev(values, default=0.0):
+    if len(values) < 2:
+        return default
+    return float(np.std(np.array(values, dtype=np.float32)))
+
+
+def lerp_score(value, good_max, bad_min):
+    if value <= good_max:
+        return 100.0
+    if value >= bad_min:
+        return 0.0
+    ratio = (bad_min - value) / max(bad_min - good_max, 1e-6)
+    return 100.0 * ratio
+
+
+def inverse_lerp_score(value, good_min, bad_max):
+    if value >= good_min:
+        return 100.0
+    if value <= bad_max:
+        return 0.0
+    ratio = (value - bad_max) / max(good_min - bad_max, 1e-6)
+    return 100.0 * ratio
+
+
+def score_color(score):
+    if score >= 85:
+        return (64, 200, 108)
+    if score >= 65:
+        return (60, 188, 255)
+    if score >= 45:
+        return (0, 200, 255)
+    return (62, 78, 255)
 
 
 def to_point(landmarks, index):
     landmark = landmarks.landmark[index]
     return np.array([landmark.x, landmark.y], dtype=np.float32)
+
+
+def to_depth(landmarks, index):
+    return float(landmarks.landmark[index].z)
 
 
 def visibility(landmarks, index):
@@ -102,6 +155,8 @@ def side_metrics(landmarks, side):
         "hip": hip,
         "knee": knee,
         "ankle": ankle,
+        "shoulder_z": to_depth(landmarks, shoulder_idx),
+        "hip_z": to_depth(landmarks, hip_idx),
         "knee_angle": angle_deg(hip, knee, ankle),
         "hip_angle": angle_deg(shoulder, hip, knee),
         "torso_tilt": torso_tilt_deg(shoulder, hip),
@@ -115,60 +170,133 @@ def side_metrics(landmarks, side):
     }
 
 
-def posture_feedback(left_metrics, right_metrics):
-    messages = []
-    avg_knee_angle = (left_metrics["knee_angle"] + right_metrics["knee_angle"]) / 2.0
-    avg_torso_tilt = (left_metrics["torso_tilt"] + right_metrics["torso_tilt"]) / 2.0
-    knee_gap = abs(left_metrics["knee"][0] - right_metrics["knee"][0])
+def detect_view_mode(left_metrics, right_metrics):
+    shoulder_span = abs(left_metrics["shoulder"][0] - right_metrics["shoulder"][0])
+    hip_span = abs(left_metrics["hip"][0] - right_metrics["hip"][0])
+    depth_gap = abs(left_metrics["shoulder_z"] - right_metrics["shoulder_z"]) + abs(
+        left_metrics["hip_z"] - right_metrics["hip_z"]
+    )
+    if shoulder_span > 0.16 and hip_span > 0.09 and depth_gap < 0.55:
+        return FRONT
+    return SIDE
+
+
+def resolve_view_mode(left_metrics, right_metrics):
+    override = VIEW_MODE_OVERRIDE.strip().lower()
+    if override == "front":
+        return FRONT
+    if override == "side":
+        return SIDE
+    return detect_view_mode(left_metrics, right_metrics)
+
+
+def build_raw_metrics(left_metrics, right_metrics, mode):
+    dominant = left_metrics if left_metrics["visibility"] >= right_metrics["visibility"] else right_metrics
     ankle_gap = abs(left_metrics["ankle"][0] - right_metrics["ankle"][0])
+    knee_gap = abs(left_metrics["knee"][0] - right_metrics["knee"][0])
+    body_center_x = (left_metrics["hip"][0] + right_metrics["hip"][0]) / 2.0
 
-    if avg_knee_angle > 110:
-        messages.append("Go lower for a full squat")
-    if avg_torso_tilt > 32:
-        messages.append("Keep your chest up")
-    if ankle_gap > 0 and knee_gap / ankle_gap < 0.65:
-        messages.append("Push knees outward")
-    if abs(left_metrics["knee_angle"] - right_metrics["knee_angle"]) > 14:
-        messages.append("Balance left and right sides")
-
-    return messages[:3]
-
-
-def feedback_to_score(messages):
-    score = 100
-    penalties = {
-        "Go lower for a full squat": 25,
-        "Keep your chest up": 20,
-        "Push knees outward": 18,
-        "Balance left and right sides": 12,
+    return {
+        "mode": mode,
+        "avg_knee_angle": (left_metrics["knee_angle"] + right_metrics["knee_angle"]) / 2.0,
+        "avg_torso_tilt": (left_metrics["torso_tilt"] + right_metrics["torso_tilt"]) / 2.0,
+        "knee_balance_gap": abs(left_metrics["knee_angle"] - right_metrics["knee_angle"]),
+        "knee_gap_ratio": knee_gap / max(ankle_gap, 0.01),
+        "side_knee_stack": abs(dominant["knee"][0] - dominant["ankle"][0]),
+        "body_center_x": body_center_x,
+        "dominant_side": LEFT if dominant is left_metrics else RIGHT,
+        "left_knee_angle": left_metrics["knee_angle"],
+        "right_knee_angle": right_metrics["knee_angle"],
     }
-    for message in messages:
-        score -= penalties.get(message, 10)
-    return max(0, min(score, 100))
 
 
-def score_to_grade(score):
-    if score >= 85:
-        return "GOOD"
-    if score >= 65:
-        return "OK"
-    return "FIX"
+class FrameSmoother:
+    def __init__(self, size):
+        self.history = {
+            "avg_knee_angle": deque(maxlen=size),
+            "avg_torso_tilt": deque(maxlen=size),
+            "knee_balance_gap": deque(maxlen=size),
+            "knee_gap_ratio": deque(maxlen=size),
+            "side_knee_stack": deque(maxlen=size),
+            "body_center_x": deque(maxlen=size),
+        }
+
+    def update(self, raw_metrics):
+        for key in self.history:
+            self.history[key].append(float(raw_metrics[key]))
+
+    def smoothed(self, raw_metrics):
+        data = dict(raw_metrics)
+        for key, values in self.history.items():
+            data[key] = average(list(values), raw_metrics[key])
+        data["knee_angle_std"] = stddev(self.history["avg_knee_angle"])
+        data["torso_tilt_std"] = stddev(self.history["avg_torso_tilt"])
+        data["center_shift_std"] = stddev(self.history["body_center_x"])
+        return data
 
 
-def message_to_voice(message):
-    mapping = {
-        "Go lower for a full squat": "조금 더 내려가세요",
-        "Keep your chest up": "가슴을 더 세우세요",
-        "Push knees outward": "무릎을 바깥으로 밀어주세요",
-        "Balance left and right sides": "좌우 균형을 맞춰주세요",
-        "Form looks stable": "좋아요 자세를 유지하세요",
-        "Great squat": "좋아요 좋은 스쿼트입니다",
-    }
-    return mapping.get(message, message)
+@dataclass
+class EvaluationResult:
+    mode: str
+    overall_score: float
+    grade: str
+    category_scores: dict
+    ordered_issues: list
+    primary_voice: str
+    highlights: dict
+
+
+@dataclass
+class RepReport:
+    rep_index: int
+    score: float
+    grade: str
+    mode: str
+    issues: list = field(default_factory=list)
+
+
+class SessionState:
+    def __init__(self):
+        self.total_reps = 0
+        self.good_reps = 0
+        self.best_score = 0.0
+        self.set_index = 1
+        self.set_reps = 0
+        self.set_scores = []
+        self.all_scores = []
+        self.recent_reports = deque(maxlen=REP_HISTORY_SIZE)
+
+    def add_report(self, report):
+        self.total_reps += 1
+        self.set_reps += 1
+        self.best_score = max(self.best_score, report.score)
+        self.all_scores.append(report.score)
+        self.set_scores.append(report.score)
+        if report.grade == "GOOD":
+            self.good_reps += 1
+        self.recent_reports.appendleft(report)
+
+        completed_set = False
+        completed_set_avg = 0.0
+        if self.set_reps >= SET_TARGET_REPS:
+            completed_set = True
+            completed_set_avg = average(self.set_scores, 0.0)
+            self.set_index += 1
+            self.set_reps = 0
+            self.set_scores = []
+        return completed_set, completed_set_avg
+
+    @property
+    def average_score(self):
+        return average(self.all_scores, 0.0)
+
+    @property
+    def current_set_average(self):
+        return average(self.set_scores, 0.0)
 
 
 class VoiceCoach:
-    def __init__(self, enabled=True, cooldown_seconds=2.8, stable_frames=12):
+    def __init__(self, enabled=True, cooldown_seconds=2.8, stable_frames=10):
         self.enabled = enabled and shutil.which("say") is not None
         self.cooldown_seconds = cooldown_seconds
         self.stable_frames = stable_frames
@@ -196,7 +324,6 @@ class VoiceCoach:
             return
         if now - self.last_spoken_at < self.cooldown_seconds:
             return
-
         if self.process and self.process.poll() is None:
             return
 
@@ -209,12 +336,167 @@ class VoiceCoach:
         self.last_spoken_at = now
 
 
-def draw_panel(image, lines, top_left, width=360, line_height=26):
+class SquatRepTracker:
+    def __init__(self):
+        self.phase = "UP"
+        self.min_knee_angle = 180.0
+        self.score_samples = []
+        self.issue_counter = Counter()
+        self.mode_counter = Counter()
+        self.last_grade = "OK"
+
+    def start_down(self, knee_angle):
+        self.phase = "DOWN"
+        self.min_knee_angle = knee_angle
+        self.score_samples = []
+        self.issue_counter = Counter()
+        self.mode_counter = Counter()
+
+    def update_down(self, evaluation, knee_angle):
+        self.min_knee_angle = min(self.min_knee_angle, knee_angle)
+        self.score_samples.append(evaluation.overall_score)
+        self.mode_counter[evaluation.mode] += 1
+        for issue, _severity in evaluation.ordered_issues[:2]:
+            self.issue_counter[issue] += 1
+
+    def finalize(self, next_rep_index):
+        score = average(self.score_samples, 0.0)
+        grade = score_to_grade(score)
+        self.last_grade = grade
+        issues = [item for item, _count in self.issue_counter.most_common(3)]
+        mode = self.mode_counter.most_common(1)[0][0] if self.mode_counter else FRONT
+        report = RepReport(rep_index=next_rep_index, score=score, grade=grade, mode=mode, issues=issues)
+        self.phase = "UP"
+        self.min_knee_angle = 180.0
+        self.score_samples = []
+        self.issue_counter = Counter()
+        self.mode_counter = Counter()
+        return report
+
+
+def score_to_grade(score):
+    if score >= 85:
+        return "GOOD"
+    if score >= 65:
+        return "OK"
+    return "FIX"
+
+
+def issue_voice_text(issue):
+    mapping = {
+        "Go lower for a full squat": "조금 더 내려가세요",
+        "Keep your chest up": "가슴을 더 세우세요",
+        "Push knees outward": "무릎을 바깥으로 밀어주세요",
+        "Keep knees stacked over mid-foot": "무릎 위치를 발 가운데에 맞춰주세요",
+        "Balance left and right sides": "좌우 균형을 맞춰주세요",
+        "Move with more control": "조금 더 천천히 안정적으로 움직여주세요",
+        "Great squat": "좋아요 좋은 스쿼트입니다",
+        "Set complete": "좋아요 한 세트 완료했습니다",
+    }
+    return mapping.get(issue, issue)
+
+
+def evaluate_front_view(metrics):
+    category_scores = {
+        "Depth": lerp_score(metrics["avg_knee_angle"], 98.0, 126.0),
+        "Chest": lerp_score(metrics["avg_torso_tilt"], 18.0, 38.0),
+        "Knees": max(0.0, 100.0 - abs(metrics["knee_gap_ratio"] - 1.0) * 180.0),
+        "Balance": max(0.0, 100.0 - metrics["knee_balance_gap"] * 4.2),
+        "Stability": max(
+            0.0,
+            100.0
+            - metrics["knee_angle_std"] * 4.0
+            - metrics["torso_tilt_std"] * 3.5
+            - metrics["center_shift_std"] * 420.0,
+        ),
+    }
+
+    issues = []
+    if category_scores["Depth"] < 70:
+        issues.append(("Go lower for a full squat", 100.0 - category_scores["Depth"]))
+    if category_scores["Chest"] < 70:
+        issues.append(("Keep your chest up", 100.0 - category_scores["Chest"]))
+    if category_scores["Knees"] < 72:
+        issues.append(("Push knees outward", 100.0 - category_scores["Knees"]))
+    if category_scores["Balance"] < 75:
+        issues.append(("Balance left and right sides", 100.0 - category_scores["Balance"]))
+    if category_scores["Stability"] < 68:
+        issues.append(("Move with more control", 100.0 - category_scores["Stability"]))
+    return category_scores, issues
+
+
+def evaluate_side_view(metrics):
+    category_scores = {
+        "Depth": lerp_score(metrics["avg_knee_angle"], 98.0, 126.0),
+        "Chest": lerp_score(metrics["avg_torso_tilt"], 16.0, 34.0),
+        "Knees": lerp_score(metrics["side_knee_stack"], 0.035, 0.12),
+        "Balance": max(0.0, 100.0 - metrics["knee_balance_gap"] * 4.0),
+        "Stability": max(
+            0.0,
+            100.0
+            - metrics["knee_angle_std"] * 4.0
+            - metrics["torso_tilt_std"] * 3.5
+            - metrics["center_shift_std"] * 420.0,
+        ),
+    }
+
+    issues = []
+    if category_scores["Depth"] < 70:
+        issues.append(("Go lower for a full squat", 100.0 - category_scores["Depth"]))
+    if category_scores["Chest"] < 70:
+        issues.append(("Keep your chest up", 100.0 - category_scores["Chest"]))
+    if category_scores["Knees"] < 72:
+        issues.append(("Keep knees stacked over mid-foot", 100.0 - category_scores["Knees"]))
+    if category_scores["Balance"] < 75:
+        issues.append(("Balance left and right sides", 100.0 - category_scores["Balance"]))
+    if category_scores["Stability"] < 68:
+        issues.append(("Move with more control", 100.0 - category_scores["Stability"]))
+    return category_scores, issues
+
+
+def evaluate_squat_form(metrics):
+    if metrics["mode"] == FRONT:
+        category_scores, issues = evaluate_front_view(metrics)
+    else:
+        category_scores, issues = evaluate_side_view(metrics)
+
+    weighted_score = (
+        category_scores["Depth"] * 0.25
+        + category_scores["Chest"] * 0.25
+        + category_scores["Knees"] * 0.20
+        + category_scores["Balance"] * 0.20
+        + category_scores["Stability"] * 0.10
+    )
+    overall_score = clamp(weighted_score, 0.0, 100.0)
+    grade = score_to_grade(overall_score)
+
+    ordered_issues = sorted(issues, key=lambda item: item[1], reverse=True)
+    primary_voice = issue_voice_text(ordered_issues[0][0]) if ordered_issues else ""
+    if not ordered_issues and overall_score >= 88:
+        primary_voice = issue_voice_text("Great squat")
+
+    highlights = {
+        "knees": score_color(category_scores["Knees"]),
+        "chest": score_color(category_scores["Chest"]),
+        "depth": score_color(category_scores["Depth"]),
+    }
+    return EvaluationResult(
+        mode=metrics["mode"],
+        overall_score=overall_score,
+        grade=grade,
+        category_scores=category_scores,
+        ordered_issues=ordered_issues,
+        primary_voice=primary_voice,
+        highlights=highlights,
+    )
+
+
+def draw_panel(image, lines, top_left, width=380, line_height=26):
     x, y = top_left
     panel_height = 18 + line_height * len(lines)
     overlay = image.copy()
     cv2.rectangle(overlay, (x, y), (x + width, y + panel_height), (20, 24, 32), -1)
-    cv2.addWeighted(overlay, 0.78, image, 0.22, 0, image)
+    cv2.addWeighted(overlay, 0.80, image, 0.20, 0, image)
 
     for idx, line in enumerate(lines):
         cy = y + 28 + idx * line_height
@@ -223,7 +505,7 @@ def draw_panel(image, lines, top_left, width=360, line_height=26):
             line,
             (x + 14, cy),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
+            0.60,
             (244, 247, 250),
             2 if idx == 0 else 1,
             cv2.LINE_AA,
@@ -233,7 +515,8 @@ def draw_panel(image, lines, top_left, width=360, line_height=26):
 def draw_progress_bar(image, label, value, max_value, top_left, size):
     x, y = top_left
     width, height = size
-    ratio = 0.0 if max_value <= 0 else max(0.0, min(value / max_value, 1.0))
+    ratio = 0.0 if max_value <= 0 else clamp(value / max_value, 0.0, 1.0)
+    bar_color = score_color(ratio * 100.0)
 
     cv2.putText(
         image,
@@ -246,7 +529,39 @@ def draw_progress_bar(image, label, value, max_value, top_left, size):
         cv2.LINE_AA,
     )
     cv2.rectangle(image, (x, y), (x + width, y + height), (70, 76, 90), 2)
-    cv2.rectangle(image, (x, y), (x + int(width * ratio), y + height), (58, 214, 122), -1)
+    cv2.rectangle(image, (x, y), (x + int(width * ratio), y + height), bar_color, -1)
+
+
+def draw_metric_cards(image, evaluation):
+    x = image.shape[1] - 250
+    y = 18
+    for label, score in evaluation.category_scores.items():
+        draw_progress_bar(image, label, score, 100.0, (x, y + 22), (210, 16))
+        y += 46
+
+
+def draw_recent_reports(image, reports):
+    lines = ["Recent Reps"]
+    if not reports:
+        lines.append("No completed reps yet")
+    else:
+        for report in list(reports)[:REP_HISTORY_SIZE]:
+            issues = ", ".join(report.issues[:2]) if report.issues else "Stable"
+            lines.append(f"#{report.rep_index}  {report.grade}  {report.score:.0f}")
+            lines.append(f"{report.mode}  |  {issues[:34]}")
+    draw_panel(image, lines, (18, 210), width=380, line_height=22)
+
+
+def draw_highlight_points(image, left_metrics, right_metrics, evaluation):
+    for point in (left_metrics["shoulder"], right_metrics["shoulder"]):
+        px = int(point[0] * image.shape[1])
+        py = int(point[1] * image.shape[0])
+        cv2.circle(image, (px, py), 7, evaluation.highlights["chest"], -1)
+
+    for point in (left_metrics["knee"], right_metrics["knee"]):
+        px = int(point[0] * image.shape[1])
+        py = int(point[1] * image.shape[0])
+        cv2.circle(image, (px, py), 8, evaluation.highlights["knees"], -1)
 
 
 def is_youtube_url(value):
@@ -372,6 +687,10 @@ def source_fps(capture, is_webcam):
     return 30.0
 
 
+def format_issue_text(issues):
+    return [issue for issue, _severity in issues[:3]] if issues else ["Form looks stable"]
+
+
 def main():
     source = resolve_source(SOURCE_PATH)
     capture = cv2.VideoCapture(source["capture_source"])
@@ -381,19 +700,19 @@ def main():
     frame_interval = 1.0 / max(source_fps(capture, source["is_webcam"]) * PLAYBACK_SPEED, 1e-6)
     next_frame_at = time.perf_counter()
 
-    phase = "UP"
-    squat_count = 0
-    min_knee_angle_in_rep = 180.0
     fps = 0.0
     frame_counter = 0
     fps_started_at = time.time()
-    feedback_history = deque(maxlen=6)
-    score_history = deque(maxlen=8)
+
+    smoother = FrameSmoother(SMOOTHING_FRAMES)
+    rep_tracker = SquatRepTracker()
+    session = SessionState()
     voice_coach = VoiceCoach(
         enabled=VOICE_FEEDBACK_ENABLED,
         cooldown_seconds=VOICE_COOLDOWN_SECONDS,
         stable_frames=VOICE_STABLE_FRAMES,
     )
+    latest_evaluation = None
 
     with mp_pose.Pose(
         min_detection_confidence=0.5,
@@ -409,15 +728,15 @@ def main():
 
             if source["is_webcam"]:
                 frame = cv2.flip(frame, 1)
+
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             rgb_frame.flags.writeable = False
             results = pose.process(rgb_frame)
-            rgb_frame.flags.writeable = True
 
             coach_lines = [
-                "Squat Coach",
-                "Stand where your full body is visible",
-                "Keys: q quit",
+                f"Squat Coach  |  Reps: {session.total_reps}",
+                f"Set {session.set_index}  |  Set reps: {session.set_reps}/{SET_TARGET_REPS}",
+                "Keys: q quit, r reset session",
             ]
 
             if results.pose_landmarks:
@@ -433,86 +752,93 @@ def main():
                 pose_visible = min(left_metrics["visibility"], right_metrics["visibility"]) > 0.45
 
                 if pose_visible:
-                    avg_knee_angle = (left_metrics["knee_angle"] + right_metrics["knee_angle"]) / 2.0
-                    avg_torso_tilt = (left_metrics["torso_tilt"] + right_metrics["torso_tilt"]) / 2.0
+                    mode = resolve_view_mode(left_metrics, right_metrics)
+                    raw_metrics = build_raw_metrics(left_metrics, right_metrics, mode)
+                    smoother.update(raw_metrics)
+                    smoothed_metrics = smoother.smoothed(raw_metrics)
+                    latest_evaluation = evaluate_squat_form(smoothed_metrics)
 
-                    if phase == "UP":
-                        min_knee_angle_in_rep = min(min_knee_angle_in_rep, avg_knee_angle)
-                        if avg_knee_angle < 118:
-                            phase = "DOWN"
-                            min_knee_angle_in_rep = avg_knee_angle
+                    knee_angle = smoothed_metrics["avg_knee_angle"]
+                    if rep_tracker.phase == "UP":
+                        if knee_angle < 118:
+                            rep_tracker.start_down(knee_angle)
                     else:
-                        min_knee_angle_in_rep = min(min_knee_angle_in_rep, avg_knee_angle)
-                        if avg_knee_angle > 156:
-                            if min_knee_angle_in_rep < 100:
-                                squat_count += 1
-                            phase = "UP"
-                            min_knee_angle_in_rep = 180.0
+                        rep_tracker.update_down(latest_evaluation, knee_angle)
+                        if knee_angle > 156:
+                            if rep_tracker.min_knee_angle < 106:
+                                report = rep_tracker.finalize(session.total_reps + 1)
+                                completed_set, completed_set_avg = session.add_report(report)
+                                if report.grade == "GOOD":
+                                    voice_coach.update(issue_voice_text("Great squat"))
+                                if completed_set:
+                                    voice_coach.update(
+                                        f"{issue_voice_text('Set complete')} 평균 점수 {completed_set_avg:.0f}점 입니다"
+                                    )
+                            else:
+                                rep_tracker.phase = "UP"
+                                rep_tracker.min_knee_angle = 180.0
+                                rep_tracker.score_samples = []
+                                rep_tracker.issue_counter = Counter()
+                                rep_tracker.mode_counter = Counter()
 
-                    if phase == "DOWN":
-                        feedback_history.extend(posture_feedback(left_metrics, right_metrics))
+                    if rep_tracker.phase == "DOWN":
+                        voice_coach.update(latest_evaluation.primary_voice)
 
-                    unique_feedback = []
-                    for message in reversed(feedback_history):
-                        if message not in unique_feedback:
-                            unique_feedback.append(message)
-                    unique_feedback = list(reversed(unique_feedback[-3:]))
-                    score = feedback_to_score(unique_feedback)
-                    score_history.append(score)
-                    avg_score = sum(score_history) / len(score_history)
-                    grade = score_to_grade(avg_score)
-
+                    issue_lines = format_issue_text(latest_evaluation.ordered_issues)
                     coach_lines = [
-                        f"Squat Coach  |  Count: {squat_count}",
-                        f"Phase: {phase}  |  Avg knee: {avg_knee_angle:.0f} deg",
-                        f"Torso tilt: {avg_torso_tilt:.0f} deg",
-                        f"Form score: {avg_score:.0f}  |  Grade: {grade}",
+                        f"Squat Coach  |  Reps: {session.total_reps}",
+                        f"Mode: {latest_evaluation.mode}  |  Phase: {rep_tracker.phase}",
+                        f"Form score: {latest_evaluation.overall_score:.0f}  |  Grade: {latest_evaluation.grade}",
+                        f"Avg knee: {smoothed_metrics['avg_knee_angle']:.0f} deg",
+                        f"Torso tilt: {smoothed_metrics['avg_torso_tilt']:.0f} deg",
                     ]
-                    if unique_feedback:
-                        coach_lines.extend(unique_feedback)
-                    else:
-                        coach_lines.append("Form looks stable")
+                    coach_lines.extend(issue_lines)
+                    coach_lines.append(f"Session avg: {session.average_score:.0f}")
 
-                    if phase == "DOWN" and unique_feedback:
-                        voice_coach.update(message_to_voice(unique_feedback[0]))
-                    elif phase == "UP" and avg_score >= 85:
-                        voice_coach.update(message_to_voice("Great squat"))
-
-                    depth_score = max(0.0, min((180.0 - avg_knee_angle) / 100.0, 1.0))
-                    draw_progress_bar(frame, "Depth", depth_score, 1.0, (22, frame.shape[0] - 88), (260, 22))
+                    draw_progress_bar(
+                        frame,
+                        "Depth",
+                        latest_evaluation.category_scores["Depth"],
+                        100.0,
+                        (22, frame.shape[0] - 96),
+                        (220, 20),
+                    )
                     draw_progress_bar(
                         frame,
                         "Chest",
-                        max(0.0, 1.0 - avg_torso_tilt / 45.0),
-                        1.0,
-                        (22, frame.shape[0] - 42),
-                        (260, 22),
+                        latest_evaluation.category_scores["Chest"],
+                        100.0,
+                        (22, frame.shape[0] - 62),
+                        (220, 20),
                     )
                     draw_progress_bar(
                         frame,
                         "Form",
-                        avg_score,
+                        latest_evaluation.overall_score,
                         100.0,
-                        (310, frame.shape[0] - 42),
-                        (220, 22),
+                        (22, frame.shape[0] - 28),
+                        (220, 20),
                     )
+                    draw_metric_cards(frame, latest_evaluation)
+                    draw_recent_reports(frame, session.recent_reports)
+                    draw_highlight_points(frame, left_metrics, right_metrics, latest_evaluation)
 
                     cv2.putText(
                         frame,
-                        f"L knee {left_metrics['knee_angle']:.0f}",
-                        (frame.shape[1] - 180, 38),
+                        f"L knee {smoothed_metrics['left_knee_angle']:.0f}",
+                        (frame.shape[1] - 160, 274),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.62,
+                        0.58,
                         (255, 255, 255),
                         2,
                         cv2.LINE_AA,
                     )
                     cv2.putText(
                         frame,
-                        f"R knee {right_metrics['knee_angle']:.0f}",
-                        (frame.shape[1] - 180, 68),
+                        f"R knee {smoothed_metrics['right_knee_angle']:.0f}",
+                        (frame.shape[1] - 160, 302),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.62,
+                        0.58,
                         (255, 255, 255),
                         2,
                         cv2.LINE_AA,
@@ -521,7 +847,7 @@ def main():
                     coach_lines = [
                         "Squat Coach",
                         "Move back so hips, knees, and ankles are visible",
-                        "Keys: q quit",
+                        "Keys: q quit, r reset session",
                     ]
             else:
                 coach_lines = [
@@ -538,13 +864,20 @@ def main():
                 fps_started_at = time.time()
 
             coach_lines.append(f"FPS: {fps:.1f}")
+            coach_lines.append("Voice: on" if voice_coach.enabled else "Voice: off")
             coach_lines.append(
-                "Source: webcam" if source["is_webcam"] else f"Source: {source['display_name'][:42]}"
-            )
-            coach_lines.append(
-                "Voice: on" if voice_coach.enabled else "Voice: off"
+                "Source: webcam" if source["is_webcam"] else f"Source: {source['display_name'][:38]}"
             )
             draw_panel(frame, coach_lines, (18, 18))
+
+            stat_lines = [
+                "Session Stats",
+                f"Best score: {session.best_score:.0f}",
+                f"Current set avg: {session.current_set_average:.0f}",
+                f"Good reps: {session.good_reps}",
+                f"View mode: {VIEW_MODE_OVERRIDE.upper() if VIEW_MODE_OVERRIDE != 'auto' else 'AUTO'}",
+            ]
+            draw_panel(frame, stat_lines, (frame.shape[1] - 280, frame.shape[0] - 180), width=250, line_height=24)
 
             cv2.imshow("Squat Posture Coach", frame)
             if source["is_webcam"]:
@@ -559,6 +892,11 @@ def main():
             key = cv2.waitKey(wait_ms) & 0xFF
             if key in (27, ord("q")):
                 break
+            if key == ord("r"):
+                smoother = FrameSmoother(SMOOTHING_FRAMES)
+                rep_tracker = SquatRepTracker()
+                session = SessionState()
+                latest_evaluation = None
 
     capture.release()
     cv2.destroyAllWindows()
